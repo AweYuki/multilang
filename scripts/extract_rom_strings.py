@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,13 +16,20 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 
+from lang_utils import normalize_android_lang
 from string_state import TARGET_XML_NAMES, compute_pending_for_version
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def run_cmd(cmd: list[str], label: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
     if check and proc.returncode != 0:
         raise RuntimeError(f"{label} failed (exit {proc.returncode}):\n{proc.stdout.strip()}")
     return proc
@@ -120,10 +128,13 @@ def extract_apks_from_image(img_path: Path, out_dir: Path) -> list[Path]:
             if proc.returncode == 0 and any(out_dir.rglob("*.apk")):
                 extracted = True
 
-    if not extracted and os.geteuid() == 0 or shutil.which("sudo"):
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not extracted and (is_root or shutil.which("sudo")):
         mnt = out_dir.parent / f"mnt_{img_path.stem}"
         mnt.mkdir(parents=True, exist_ok=True)
-        mount_cmd = ["sudo", "mount", "-o", "ro,loop", str(img_path), str(mnt)]
+        mount_cmd = ["mount", "-o", "ro,loop", str(img_path), str(mnt)]
+        if not is_root:
+            mount_cmd = ["sudo", *mount_cmd]
         proc = run_cmd(mount_cmd, f"mount {img_path.name}", check=False)
         if proc.returncode == 0:
             try:
@@ -134,7 +145,8 @@ def extract_apks_from_image(img_path: Path, out_dir: Path) -> list[Path]:
                     shutil.copy2(apk, dest)
                 extracted = True
             finally:
-                run_cmd(["sudo", "umount", str(mnt)], f"umount {img_path.name}", check=False)
+                umount_cmd = ["umount", str(mnt)] if is_root else ["sudo", "umount", str(mnt)]
+                run_cmd(umount_cmd, f"umount {img_path.name}", check=False)
                 mnt.rmdir()
 
     if not extracted:
@@ -155,7 +167,8 @@ def decode_and_collect_apk(
     decode_root: Path,
     out_version_dir: Path,
 ) -> tuple[str, str] | None:
-    tmp_out = decode_root / f"{apk_path.stem}_{abs(hash(str(apk_path)))}"
+    apk_hash = hashlib.sha1(str(apk_path).encode("utf-8")).hexdigest()[:12]
+    tmp_out = decode_root / f"{apk_path.stem}_{apk_hash}"
     if tmp_out.exists():
         shutil.rmtree(tmp_out)
 
@@ -240,6 +253,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    target_lang = normalize_android_lang(args.target_lang) or "vi"
     out_version_dir = args.out_dir / args.version
     overlays_version_dir = args.overlays_dir / args.version
     pending_version_dir = args.pending_dir / args.version
@@ -252,9 +266,9 @@ def main() -> int:
             overlays_version_dir,
             pending_version_dir,
             prev_untranslated_dir=None,
-            target_lang=args.target_lang,
+            target_lang=target_lang,
         )
-        print(f"Computed pending for {args.version}: {pkg_count} package(s), {entry_count} entry(s) in {pending_version_dir}")
+        print(f"Computed pending for {args.version} ({target_lang}): {pkg_count} package(s), {entry_count} entry(s) in {pending_version_dir}")
         return 0
 
     if not args.rom_url and not args.rom_file:
@@ -329,7 +343,7 @@ def main() -> int:
             overlays_version_dir,
             pending_version_dir,
             prev_untranslated_dir=prev_snapshot,
-            target_lang=args.target_lang,
+            target_lang=target_lang,
         )
 
     print(

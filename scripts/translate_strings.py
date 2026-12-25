@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 
+from lang_utils import normalize_android_lang
 from string_state import (
     TARGET_XML_NAMES,
     ensure_overlay_metadata,
@@ -31,7 +32,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_API_BASE = "https://translate.hzzmonet.io.vn/api/v1"
 DEFAULT_MODEL = "cx/gpt-6-luna"
 MAX_FILE_BYTES = 9 * 1024 * 1024  # 9 MB safety margin under 10 MB limit
-TAG_BLOCK_RE = re.compile(r"\[\[(\d+)\]\]\s*(.*?)\s*\[\[/\1\]\]", re.DOTALL)
+TAG_BLOCK_RE = re.compile(r"\[\[(\d+)\]\](.*?)\[\[/\1\]\]", re.DOTALL)
 CODE_FENCE_RE = re.compile(r"^```(?:xml)?\s*\n(.*?)\n```\s*$", re.DOTALL)
 
 
@@ -66,6 +67,17 @@ def strip_code_fences(text: str) -> str:
     return m.group(1).strip() if m else stripped
 
 
+def _retry_delay(exc: urllib.error.HTTPError | None, attempt: int) -> float:
+    if exc is not None:
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        if retry_after:
+            try:
+                return min(60.0, max(1.0, float(retry_after)))
+            except ValueError:
+                pass
+    return float(2 ** (attempt + 1))
+
+
 def call_translate_file_api(
     filename: str,
     xml_bytes: bytes,
@@ -76,6 +88,7 @@ def call_translate_file_api(
     model: str,
     timeout: int = 180,
     max_retries: int = 3,
+    stop_event: threading.Event | None = None,
 ) -> str:
     url = f"{api_base.rstrip('/')}/translate-file"
     boundary = f"----MultilangBoundary{uuid.uuid4().hex}"
@@ -103,6 +116,9 @@ def call_translate_file_api(
 
     last_err: Exception | None = None
     for attempt in range(max_retries + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise TranslateAPIError("Stopped due to prior API error")
+        http_err: urllib.error.HTTPError | None = None
         req = urllib.request.Request(
             url,
             data=body,
@@ -121,6 +137,7 @@ def call_translate_file_api(
                     return cleaned
                 return strip_code_fences(extract_translated_text(json.loads(raw)))
         except urllib.error.HTTPError as exc:
+            http_err = exc
             err_body = exc.read().decode("utf-8", errors="replace")
             last_err = TranslateAPIError(f"HTTP {exc.code}: {err_body}")
             if exc.code in (400, 401, 403, 404, 413, 415, 422):
@@ -129,7 +146,7 @@ def call_translate_file_api(
             last_err = exc
 
         if attempt < max_retries:
-            time.sleep(2 ** (attempt + 1))
+            time.sleep(_retry_delay(http_err, attempt))
 
     raise TranslateAPIError(str(last_err))
 
@@ -143,6 +160,7 @@ def call_translate_api(
     model: str,
     timeout: int = 90,
     max_retries: int = 3,
+    stop_event: threading.Event | None = None,
 ) -> str:
     if not text.strip():
         return text
@@ -159,6 +177,9 @@ def call_translate_api(
 
     last_err: Exception | None = None
     for attempt in range(max_retries + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise TranslateAPIError("Stopped due to prior API error")
+        http_err: urllib.error.HTTPError | None = None
         req = urllib.request.Request(
             url,
             data=body,
@@ -171,9 +192,10 @@ def call_translate_api(
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = resp.read().decode("utf-8", errors="replace")
                 return extract_translated_text(json.loads(raw))
         except urllib.error.HTTPError as exc:
+            http_err = exc
             err_body = exc.read().decode("utf-8", errors="replace")
             last_err = TranslateAPIError(f"HTTP {exc.code}: {err_body}")
             if exc.code in (400, 401, 403):
@@ -182,7 +204,7 @@ def call_translate_api(
             last_err = exc
 
         if attempt < max_retries:
-            time.sleep(2 ** (attempt + 1))
+            time.sleep(_retry_delay(http_err, attempt))
 
     raise TranslateAPIError(str(last_err))
 
@@ -194,12 +216,13 @@ def translate_batch_texts(
     source: str,
     target: str,
     model: str,
+    stop_event: threading.Event | None = None,
 ) -> list[str]:
     if len(texts) == 1:
-        return [call_translate_api(texts[0], api_base, token, source, target, model)]
+        return [call_translate_api(texts[0], api_base, token, source, target, model, stop_event=stop_event)]
 
     packed = "\n".join(f"[[{idx}]]{t}[[/{idx}]]" for idx, t in enumerate(texts))
-    raw_reply = call_translate_api(packed, api_base, token, source, target, model)
+    raw_reply = call_translate_api(packed, api_base, token, source, target, model, stop_event=stop_event)
 
     parsed: dict[int, str] = {}
     for match in TAG_BLOCK_RE.finditer(raw_reply):
@@ -212,7 +235,7 @@ def translate_batch_texts(
         if idx in parsed and parsed[idx].strip():
             results.append(parsed[idx])
         else:
-            results.append(call_translate_api(orig, api_base, token, source, target, model))
+            results.append(call_translate_api(orig, api_base, token, source, target, model, stop_event=stop_event))
     return results
 
 
@@ -278,8 +301,7 @@ def serialize_entries_xml(entries: list[ET.Element]) -> bytes:
     root = ET.Element("resources")
     for elem in entries:
         root.append(elem)
-    tree = ET.ElementTree(root)
-    ET.indent(tree, space="    ")
+    ET.indent(root, space="    ")
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
@@ -326,12 +348,15 @@ def translate_xml_via_batches(
     model: str,
     batch_size: int,
     max_batch_chars: int,
+    stop_event: threading.Event | None = None,
 ) -> int:
     batches = build_entry_batches(pending_entries, batch_size, max_batch_chars)
     remaining_map: dict[int, ET.Element] = {i: e for i, e in enumerate(pending_entries)}
     translated_count = 0
 
     for b_idx, (indices, elems, slots) in enumerate(batches, start=1):
+        if stop_event is not None and stop_event.is_set():
+            break
         if slots:
             translated_texts = translate_batch_texts(
                 [s.text for s in slots],
@@ -340,6 +365,7 @@ def translate_xml_via_batches(
                 source,
                 target,
                 model,
+                stop_event=stop_event,
             )
             for slot, t_val in zip(slots, translated_texts):
                 slot.setter(t_val)
@@ -366,16 +392,20 @@ def translate_package(
     token: str,
     source: str,
     target: str,
+    target_dir_lang: str,
     model: str,
     batch_size: int,
     max_batch_chars: int,
     use_file_api: bool,
+    stop_event: threading.Event | None = None,
 ) -> int:
     pending_values = pending_pkg_dir / "res" / "values"
-    overlay_values = overlay_pkg_dir / "res" / f"values-{target}"
+    overlay_values = overlay_pkg_dir / "res" / f"values-{target_dir_lang}"
     translated_total = 0
 
     for xml_name in TARGET_XML_NAMES:
+        if stop_event is not None and stop_event.is_set():
+            break
         pending_xml = pending_values / xml_name
         if not pending_xml.is_file():
             continue
@@ -393,7 +423,7 @@ def translate_package(
             translated_total += translate_xml_via_batches(
                 pkg_name, xml_name, pending_xml, overlay_xml, pending_entries,
                 translated_entries, api_base, token, source, target, model,
-                batch_size, max_batch_chars,
+                batch_size, max_batch_chars, stop_event=stop_event,
             )
             continue
 
@@ -403,11 +433,13 @@ def translate_package(
         }
 
         for c_idx, chunk in enumerate(chunks, start=1):
+            if stop_event is not None and stop_event.is_set():
+                break
             xml_bytes = serialize_entries_xml(chunk)
             size_kb = len(xml_bytes) / 1024.0
             try:
                 resp_xml = call_translate_file_api(
-                    xml_name, xml_bytes, api_base, token, source, target, model
+                    xml_name, xml_bytes, api_base, token, source, target, model, stop_event=stop_event
                 )
                 parsed_map = parse_translated_xml_entries(resp_xml)
                 if not parsed_map:
@@ -420,8 +452,9 @@ def translate_package(
                         remaining_map.pop(key, None)
                         matched += 1
 
-                write_resources_xml(overlay_xml, list(translated_entries.values()))
-                write_resources_xml(pending_xml, list(remaining_map.values()))
+                if matched > 0:
+                    write_resources_xml(overlay_xml, list(translated_entries.values()))
+                    write_resources_xml(pending_xml, list(remaining_map.values()))
                 translated_total += matched
                 print(
                     f"  [{pkg_name}] {xml_name}: file chunk {c_idx}/{len(chunks)} "
@@ -431,7 +464,7 @@ def translate_package(
             except (ET.ParseError, TranslateAPIError) as exc:
                 # Only fall back to /translate batching on format/404/415/422 errors; propagate auth/5xx
                 msg = str(exc)
-                if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 5")):
+                if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 5", "Stopped due to prior")):
                     raise
                 print(
                     f"  [{pkg_name}] {xml_name}: /translate-file fallback ({exc}), using batch /translate ...",
@@ -441,7 +474,7 @@ def translate_package(
                 translated_total += translate_xml_via_batches(
                     pkg_name, xml_name, pending_xml, overlay_xml, leftover,
                     translated_entries, api_base, token, source, target, model,
-                    batch_size, max_batch_chars,
+                    batch_size, max_batch_chars, stop_event=stop_event,
                 )
                 break
 
@@ -459,8 +492,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--api-base", default=DEFAULT_API_BASE, help="Translate API base URL (default: .../api/v1)")
     parser.add_argument("--token", default=os.environ.get("TRANSLATE_API_TOKEN", ""), help="Bearer token")
     parser.add_argument("--source", default="auto", help="Source language (default: auto)")
-    parser.add_argument("--target", default="vi", help="Target language (default: vi)")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Model name (default: cx/gpt-6.1-sol)")
+    parser.add_argument("--target", default="vi", help="Any target language code or name (e.g. vi, en, ja, ko, ru, zh-rCN)")
+    parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Model name (default: {DEFAULT_MODEL})")
     parser.add_argument("--packages", default="", help="Comma-separated package names to translate")
     parser.add_argument("--batch-size", type=int, default=100, help="Fallback batch size (default: 100)")
     parser.add_argument("--max-batch-chars", type=int, default=15000, help="Fallback max chars (default: 15000)")
@@ -495,10 +528,12 @@ def main() -> int:
         print("No pending packages to translate.")
         return 0
 
+    target_dir_lang = normalize_android_lang(args.target) or args.target.strip()
     total_pkgs = len(pkg_dirs)
     print(
         f"Starting translation: {total_pkgs} package(s) in {args.version} "
-        f"(model={args.model}, file_api={not args.no_file_api}, workers={args.workers})",
+        f"(target={args.target} -> values-{target_dir_lang}, model={args.model}, "
+        f"file_api={not args.no_file_api}, workers={args.workers})",
         flush=True,
     )
 
@@ -521,10 +556,12 @@ def main() -> int:
                 args.token,
                 args.source,
                 args.target,
+                target_dir_lang,
                 args.model,
                 batch_size=max(1, args.batch_size),
                 max_batch_chars=max(500, args.max_batch_chars),
                 use_file_api=not args.no_file_api,
+                stop_event=stop_event,
             )
             with counter_lock:
                 total_translated += count

@@ -53,12 +53,8 @@ on:
         required: true
         default: "all"
       language_mode:
-        description: "Language mode: 'vi' (Vietnamese), 'en' (English), or 'all' (sync & build all languages)"
-        type: choice
-        options:
-          - vi
-          - en
-          - all
+        description: "Any language: 'vi', 'en', 'all', code (e.g. ru, ja, ko, pt-rBR, zh-rCN), name (e.g. Russian), or comma-separated (e.g. vi,en)"
+        type: string
         required: true
         default: "vi"
       overlays:
@@ -120,29 +116,26 @@ jobs:
         run: |
           set -euo pipefail
           DEFAULT_REPO="https://github.com/ingbrzy/Xiaomi.eu-HyperOS-4.0-XML-Global.git"
-          if [ "$LANGUAGE_MODE" = "vi" ] && [ "$XIAOMI_EU_REPO" = "$DEFAULT_REPO" ] && { [ "$TARGET_VERSION" = "all" ] || [ -d "sources/xiaomi-eu/${TARGET_VERSION}" ]; }; then
+          NORM_LANG="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from lang_utils import parse_lang_tokens, normalize_android_lang; toks = parse_lang_tokens(sys.argv[1]); print(",".join(normalize_android_lang(t).lower() for t in toks))' "$LANGUAGE_MODE")"
+          INCLUDE_MIUI14="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from lang_utils import is_vi_only_or_all; print("1" if is_vi_only_or_all(sys.argv[1]) else "0")' "$LANGUAGE_MODE")"
+
+          if [ "$NORM_LANG" = "vi" ] && [ "$XIAOMI_EU_REPO" = "$DEFAULT_REPO" ] && { [ "$TARGET_VERSION" = "all" ] || [ -d "sources/xiaomi-eu/${TARGET_VERSION}" ]; }; then
             echo "Using pre-synced sources/xiaomi-eu (${TARGET_VERSION}) from repo."
             echo "dir=sources/xiaomi-eu" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          case "$LANGUAGE_MODE" in
-            vi) SYNC_LANG="Vietnamese" ;;
-            en) SYNC_LANG="English" ;;
-            all) SYNC_LANG="all" ;;
-          esac
-
           sync_ver() {
             local ver="$1"
             local repo="$2"
             local variants="$3"
-            echo "Syncing ${ver} (${SYNC_LANG}) from ${repo} [${variants}]..."
+            echo "Syncing ${ver} (${LANGUAGE_MODE}) from ${repo} [${variants}]..."
             python3 scripts/sync_xml.py \
               --repo-url "$repo" \
               --overlays-dir /tmp/xiaomi-eu-overlays \
               --version "$ver" \
               --variants "$variants" \
-              --lang "$SYNC_LANG"
+              --lang "$LANGUAGE_MODE"
           }
 
           if [ "$XIAOMI_EU_REPO" != "$DEFAULT_REPO" ]; then
@@ -150,7 +143,7 @@ jobs:
             [ "$ver" = "all" ] && ver="os4-a17"
             sync_ver "$ver" "$XIAOMI_EU_REPO" "qcom-sdk37,mtk-sdk37"
           else
-            if { [ "$TARGET_VERSION" = "all" ] || [ "$TARGET_VERSION" = "miui14" ]; } && [ "$SYNC_LANG" != "English" ]; then
+            if { [ "$TARGET_VERSION" = "all" ] || [ "$TARGET_VERSION" = "miui14" ]; } && [ "$INCLUDE_MIUI14" = "1" ]; then
               sync_ver "miui14" "https://github.com/butinhi/MIUI-14-XML-Vietnamese.git" "."
             fi
             if [ "$TARGET_VERSION" = "all" ] || [ "$TARGET_VERSION" = "os1-a13" ]; then
@@ -178,6 +171,7 @@ jobs:
           echo "dir=/tmp/xiaomi-eu-overlays" >> "$GITHUB_OUTPUT"
 
       - name: Build overlay APKs
+        id: build_apks
         env:
           STRING_SOURCE: ${{ inputs.string_source || 'repo' }}
           XIAOMI_EU_DIR: ${{ steps.xiaomi_eu.outputs.dir || 'sources/xiaomi-eu' }}
@@ -189,6 +183,14 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASS: ${{ secrets.KEY_PASS }}
         run: |
+          LANG_SLUG="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from lang_utils import sanitize_slug; print(sanitize_slug(sys.argv[1].replace(",", "-")))' "$LANGUAGE_MODE")"
+          echo "lang_slug=${LANG_SLUG}" >> "$GITHUB_OUTPUT"
+
+          if [ "$STRING_SOURCE" = "repo" ] && [ ! -d "overlays" ] && [ -d "$XIAOMI_EU_DIR" ]; then
+            echo "overlays/ not found; falling back to ${XIAOMI_EU_DIR}."
+            STRING_SOURCE="xiaomi-eu"
+          fi
+
           ARGS=(--out dist --compile-sdk "$COMPILE_SDK" --version "$ROM_VERSION" --lang-mode "$LANGUAGE_MODE")
           case "$STRING_SOURCE" in
             repo)
@@ -223,21 +225,21 @@ jobs:
       - name: Upload overlay APKs artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hyperos-cn-overlays-${{ inputs.version || 'all' }}-${{ inputs.language_mode || 'vi' }}
+          name: hyperos-cn-overlays-${{ inputs.version || 'all' }}-${{ steps.build_apks.outputs.lang_slug }}
           path: dist/**/*.apk
           if-no-files-found: error
 
       - name: Prepare release assets
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.create_release)
         env:
-          LANGUAGE_MODE: ${{ inputs.language_mode || 'vi' }}
+          LANG_SLUG: ${{ steps.build_apks.outputs.lang_slug }}
         run: |
           mkdir -p release_assets
           ver_count=$(find dist -mindepth 1 -maxdepth 1 -type d | wc -l)
           for ver_dir in dist/*/; do
             [ -d "$ver_dir" ] || continue
             ver=$(basename "$ver_dir")
-            (cd "$ver_dir" && zip -q -r "../../release_assets/hyperos-cn-overlays-${ver}-${LANGUAGE_MODE}.zip" ./*.apk)
+            (cd "$ver_dir" && zip -q -r "../../release_assets/hyperos-cn-overlays-${ver}-${LANG_SLUG}.zip" ./*.apk)
             if [ "$ver_count" -eq 1 ]; then
               cp "$ver_dir"*.apk release_assets/
             fi

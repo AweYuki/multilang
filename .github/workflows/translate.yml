@@ -18,12 +18,12 @@ on:
         required: true
         default: "os4-a17"
       model:
-        description: "Translation model (e.g. cx/gpt-6.1-sol)"
+        description: "Translation model (e.g. cx/gpt-6-luna)"
         required: true
-        default: "cx/gpt-6.1-sol"
+        default: "cx/gpt-6-luna"
         type: string
       target_lang:
-        description: "Target language code"
+        description: "Any target language code or name (e.g. vi, en, ja, ko, ru, zh-rCN)"
         required: true
         default: "vi"
         type: string

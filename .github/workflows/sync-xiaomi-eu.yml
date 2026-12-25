@@ -19,7 +19,7 @@ on:
         required: true
         default: "all"
       lang:
-        description: "Language folder in Xiaomi.eu repo ('all' for all languages, or e.g. Vietnamese)"
+        description: "Any language folder, code (e.g. vi, en, ru, ja, pt-rBR), comma-separated list, or 'all'"
         required: true
         default: "all"
         type: string
@@ -66,7 +66,8 @@ jobs:
             echo "::endgroup::"
           }
 
-          if [ "$TARGET_VERSION" = "all" ] || [ "$TARGET_VERSION" = "miui14" ]; then
+          INCLUDE_MIUI14="$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from lang_utils import is_vi_only_or_all; print("1" if is_vi_only_or_all(sys.argv[1]) else "0")' "$SYNC_LANG")"
+          if { [ "$TARGET_VERSION" = "all" ] || [ "$TARGET_VERSION" = "miui14" ]; } && [ "$INCLUDE_MIUI14" = "1" ]; then
             sync_one "miui14" "https://github.com/butinhi/MIUI-14-XML-Vietnamese.git" "."
           fi
           if [ "$TARGET_VERSION" = "all" ] || [ "$TARGET_VERSION" = "os1-a13" ]; then

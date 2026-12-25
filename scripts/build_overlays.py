@@ -13,8 +13,11 @@ import re
 import shutil
 import subprocess
 import sys
+from typing import Callable
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
+
+from lang_utils import apk_label_for_lang, build_res_dir_matcher
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
@@ -194,11 +197,12 @@ def sanitize_package_segment(name: str) -> str:
     return cleaned.strip(".") or "overlay"
 
 
-def build_manifest_xml(overlay_dir: Path, config: dict, work_dir: Path) -> Path:
+def build_manifest_xml(overlay_dir: Path, config: dict, work_dir: Path) -> tuple[Path, str]:
     custom_manifest = overlay_dir / "AndroidManifest.xml"
     if custom_manifest.is_file():
-        ET.parse(custom_manifest)
-        return custom_manifest
+        root = ET.parse(custom_manifest).getroot()
+        pkg = root.attrib.get("package") or overlay_dir.name
+        return custom_manifest, pkg
 
     meta: dict = {}
     meta_file = overlay_dir / "overlay.json"
@@ -244,7 +248,7 @@ def build_manifest_xml(overlay_dir: Path, config: dict, work_dir: Path) -> Path:
 
     generated_path = work_dir / "AndroidManifest.xml"
     generated_path.write_text(manifest_content, encoding="utf-8")
-    return generated_path
+    return generated_path, overlay_package
 
 
 def run_cmd(cmd: list[str], label: str) -> None:
@@ -253,28 +257,24 @@ def run_cmd(cmd: list[str], label: str) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="replace",
     )
     if proc.returncode != 0:
         raise RuntimeError(f"{label} failed (exit {proc.returncode}):\n{proc.stdout.strip()}")
 
 
-LANG_PATTERNS = {
-    "vi": re.compile(r"(?:^|-)vi(?:-|$)"),
-    "en": re.compile(r"(?:^|-)en(?:-|$)"),
-}
-
-
 def should_include_res_dir(name: str, lang_mode: str) -> bool:
-    if lang_mode == "all":
-        return True
-    pattern = LANG_PATTERNS.get(lang_mode)
-    return bool(pattern and pattern.search(name))
+    return build_res_dir_matcher(lang_mode)(name)
 
 
-def has_matching_res(res_dir: Path, fallback_res_dir: Path | None, lang_mode: str) -> bool:
+def has_matching_res(
+    res_dir: Path,
+    fallback_res_dir: Path | None,
+    matcher: Callable[[str], bool],
+) -> bool:
     for candidate in (res_dir, fallback_res_dir):
         if candidate and candidate.is_dir():
-            if any(c.is_dir() and should_include_res_dir(c.name, lang_mode) for c in candidate.iterdir()):
+            if any(c.is_dir() and matcher(c.name) for c in candidate.iterdir()):
                 return True
     return False
 
@@ -284,11 +284,9 @@ def stage_res_dir(
     fallback_res_dir: Path | None,
     work_dir: Path,
     lang_mode: str,
+    matcher: Callable[[str], bool],
 ) -> Path:
-    def should_include(name: str) -> bool:
-        return should_include_res_dir(name, lang_mode)
-
-    if fallback_res_dir is None and lang_mode == "all":
+    if fallback_res_dir is None and lang_mode.strip().lower() == "all":
         return res_dir
 
     staged_res = work_dir / "res"
@@ -297,19 +295,19 @@ def stage_res_dir(
 
     if fallback_res_dir and fallback_res_dir.is_dir():
         for child in fallback_res_dir.iterdir():
-            if child.is_dir() and should_include(child.name):
+            if child.is_dir() and matcher(child.name):
                 shutil.copytree(child, staged_res / child.name, dirs_exist_ok=True)
                 matched += 1
 
     if res_dir.is_dir():
         for child in res_dir.iterdir():
-            if not (child.is_dir() and should_include(child.name)):
+            if not (child.is_dir() and matcher(child.name)):
                 continue
             dst_sub = staged_res / child.name
             if not dst_sub.exists():
                 shutil.copytree(child, dst_sub, dirs_exist_ok=True)
             else:
-                # Merge XML files so primary source overrides fallback on duplicate keys
+                # Merge XML files so primary source overrides fallback on duplicate named keys
                 for item in child.rglob("*"):
                     if not item.is_file():
                         continue
@@ -320,17 +318,29 @@ def stage_res_dir(
                         try:
                             fb_root = ET.parse(dst_file).getroot()
                             pr_root = ET.parse(item).getroot()
-                            merged: dict[tuple[str, str | None], ET.Element] = {}
+                            merged: dict[tuple[str, str], ET.Element] = {}
+                            unnamed: list[ET.Element] = []
                             for el in fb_root:
-                                merged[(el.tag, el.attrib.get("name"))] = el
+                                name = el.attrib.get("name")
+                                if name is not None:
+                                    merged[(el.tag, name)] = el
+                                else:
+                                    unnamed.append(el)
                             for el in pr_root:
-                                merged[(el.tag, el.attrib.get("name"))] = el
+                                name = el.attrib.get("name")
+                                if name is not None:
+                                    merged[(el.tag, name)] = el
+                                else:
+                                    unnamed.append(el)
                             out_root = ET.Element("resources")
                             for el in merged.values():
                                 out_root.append(el)
-                            out_tree = ET.ElementTree(out_root)
-                            ET.indent(out_tree, space="    ")
-                            out_tree.write(dst_file, encoding="utf-8", xml_declaration=True)
+                            for el in unnamed:
+                                out_root.append(el)
+                            ET.indent(out_root, space="    ")
+                            ET.ElementTree(out_root).write(
+                                dst_file, encoding="utf-8", xml_declaration=True
+                            )
                             continue
                         except ET.ParseError:
                             pass
@@ -352,6 +362,7 @@ def build_single_overlay(
     keystore: KeystoreConfig | None,
     validate_only: bool,
     lang_mode: str,
+    matcher: Callable[[str], bool],
     apk_filename: str | None = None,
 ) -> Path | None:
     res_dir = overlay_dir / "res"
@@ -364,11 +375,15 @@ def build_single_overlay(
         shutil.rmtree(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    active_res_dir = stage_res_dir(res_dir, fb_res_dir, work_dir, lang_mode)
+    active_res_dir = stage_res_dir(res_dir, fb_res_dir, work_dir, lang_mode, matcher)
     validate_xml_tree(active_res_dir)
 
-    manifest_source = overlay_dir if (overlay_dir / "AndroidManifest.xml").is_file() or (overlay_dir / "overlay.json").is_file() else (fallback_overlay_dir or overlay_dir)
-    manifest_path = build_manifest_xml(manifest_source, config, work_dir)
+    manifest_source = (
+        overlay_dir
+        if (overlay_dir / "AndroidManifest.xml").is_file() or (overlay_dir / "overlay.json").is_file()
+        else (fallback_overlay_dir or overlay_dir)
+    )
+    manifest_path, manifest_pkg = build_manifest_xml(manifest_source, config, work_dir)
     if validate_only:
         return None
 
@@ -376,7 +391,6 @@ def build_single_overlay(
     compiled_zip = work_dir / "compiled.zip"
     unaligned_apk = work_dir / "unaligned.apk"
     aligned_apk = work_dir / "aligned.apk"
-    manifest_pkg = ET.parse(manifest_path).getroot().attrib.get("package") or overlay_dir.name
     out_apk = out_dir / (apk_filename or f"{manifest_pkg}.apk")
 
     min_sdk = str(config.get("minSdk", 33))
@@ -456,9 +470,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--lang-mode",
-        choices=["vi", "en", "all"],
+        type=str,
         default="all",
-        help="Language build mode: 'vi' (Vietnamese), 'en' (English), or 'all' (all languages in res/)",
+        help="Language filter: 'all', any Android/BCP-47 code (e.g. vi, en, ja, zh-rCN, pt-rBR), name (e.g. Russian), or comma-separated list (e.g. vi,en)",
     )
     parser.add_argument(
         "--validate-only",
@@ -483,24 +497,36 @@ def main() -> int:
         return 1
 
     configured_versions: dict = config.get("versions", {})
+    flat_layout = False
     if args.version == "all":
-        version_names = [
-            d.name
+        candidate_dirs = [
+            d
             for d in sorted(args.overlays_dir.iterdir())
             if d.is_dir() and not d.name.startswith(".")
         ]
-        # Support flat overlays/<pkg>/res layout if no version dirs exist
-        if not version_names:
+        if not candidate_dirs:
             print("No version directories found under overlays/.", file=sys.stderr)
             return 1
+        # Detect flat overlays/<pkg>/res layout vs versioned overlays/<version>/<pkg>/res layout
+        if all((d / "res").is_dir() for d in candidate_dirs):
+            flat_layout = True
+            version_names = [""]
+        else:
+            version_names = [d.name for d in candidate_dirs]
     else:
         version_names = [v.strip() for v in args.version.split(",") if v.strip()]
 
-    apk_label = {"vi": "vietnamese", "en": "english"}.get(args.lang_mode, "multilang")
+    lang_matcher = build_res_dir_matcher(args.lang_mode)
+    apk_label = apk_label_for_lang(args.lang_mode)
     tasks: list[tuple[str, Path, Path | None, dict, Path, Path, str]] = []
     for ver in version_names:
-        ver_dir = args.overlays_dir / ver
-        fb_ver_dir = (args.fallback_dir / ver) if args.fallback_dir else None
+        ver_dir = args.overlays_dir if flat_layout else (args.overlays_dir / ver)
+        fb_ver_dir = (
+            (args.fallback_dir if flat_layout else (args.fallback_dir / ver))
+            if args.fallback_dir
+            else None
+        )
+        ver_label = "flat" if flat_layout else ver
         if not ver_dir.is_dir() and not (fb_ver_dir and fb_ver_dir.is_dir()):
             if args.version != "all":
                 print(f"Error: version directory not found: {ver_dir}", file=sys.stderr)
@@ -528,7 +554,7 @@ def main() -> int:
             if has_matching_res(
                 pkg_map[n][0] / "res",
                 (pkg_map[n][1] / "res") if pkg_map[n][1] else None,
-                args.lang_mode,
+                lang_matcher,
             )
         ]
         if not pkg_names:
@@ -541,22 +567,22 @@ def main() -> int:
         if args.compile_sdk is not None:
             ver_config["compileSdk"] = args.compile_sdk
 
-        ver_build_dir = args.build_dir / ver
-        ver_out_dir = args.out / ver
+        ver_build_dir = args.build_dir if flat_layout else (args.build_dir / ver)
+        ver_out_dir = args.out if flat_layout else (args.out / ver)
         for idx, pkg_name in enumerate(pkg_names, start=1):
             ov_dir, fb_ov_dir = pkg_map[pkg_name]
             apk_filename = f"awe.{apk_label}{idx:02d}.apk"
-            tasks.append((ver, ov_dir, fb_ov_dir, ver_config, ver_build_dir, ver_out_dir, apk_filename))
+            tasks.append((ver_label, ov_dir, fb_ov_dir, ver_config, ver_build_dir, ver_out_dir, apk_filename))
 
     if not tasks:
         print("No overlays found to build.", file=sys.stderr)
         return 1
 
-    toolchain: Toolchain | None = None
+    toolchains: dict[int, Toolchain] = {}
     keystore: KeystoreConfig | None = None
     if not args.validate_only:
-        default_compile_sdk = int(tasks[0][3].get("compileSdk", 35))
-        toolchain = resolve_toolchain(default_compile_sdk)
+        for sdk_ver in sorted({int(t[3].get("compileSdk", 35)) for t in tasks}):
+            toolchains[sdk_ver] = resolve_toolchain(sdk_ver)
         keystore = ensure_keystore(args.build_dir, args)
         for _, _, _, _, _, ver_out_dir, _ in tasks:
             ver_out_dir.mkdir(parents=True, exist_ok=True)
@@ -574,10 +600,11 @@ def main() -> int:
                 ver_config,
                 ver_build_dir,
                 ver_out_dir,
-                toolchain,
+                None if args.validate_only else toolchains[int(ver_config.get("compileSdk", 35))],
                 keystore,
                 args.validate_only,
                 args.lang_mode,
+                lang_matcher,
                 apk_filename,
             ): f"{ver}/{ov_dir.name}"
             for ver, ov_dir, fb_ov_dir, ver_config, ver_build_dir, ver_out_dir, apk_filename in tasks

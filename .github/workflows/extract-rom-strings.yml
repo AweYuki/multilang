@@ -25,6 +25,11 @@ on:
         description: "Comma-separated partitions to unpack"
         required: false
         default: "system,system_ext,product,mi_ext"
+      target_lang:
+        description: "Target language code or name for computing pending delta (e.g. vi, en, ja, ru, pt-rBR)"
+        required: false
+        default: "vi"
+        type: string
       commit_to_repo:
         description: "Commit and push extracted XMLs to untranslated/<version>/"
         type: boolean
@@ -74,11 +79,13 @@ jobs:
           ROM_URL: ${{ inputs.rom_url }}
           ROM_VERSION: ${{ inputs.version }}
           PARTITIONS: ${{ inputs.partitions }}
+          TARGET_LANG: ${{ inputs.target_lang || 'vi' }}
         run: |
           python3 scripts/extract_rom_strings.py \
             --rom-url "$ROM_URL" \
             --version "$ROM_VERSION" \
             --partitions "$PARTITIONS" \
+            --target-lang "$TARGET_LANG" \
             --payload-dumper /tmp/tools/payload-dumper-go \
             --apktool /tmp/tools/apktool.jar \
             --clean

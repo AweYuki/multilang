@@ -66,6 +66,9 @@ def compute_pending_for_package(
     total_pending = 0
     for xml_name in TARGET_XML_NAMES:
         src_entries = load_xml_entries(untranslated_values_dir / xml_name)
+        if not src_entries:
+            write_resources_xml(pending_values_dir / xml_name, [])
+            continue
         prev_entries = (
             load_xml_entries(prev_untranslated_values_dir / xml_name)
             if prev_untranslated_values_dir
@@ -88,8 +91,10 @@ def compute_pending_for_package(
         write_resources_xml(pending_values_dir / xml_name, pending_list)
         total_pending += len(pending_list)
 
-    if total_pending == 0 and pending_values_dir.parent.parent.exists():
-        shutil.rmtree(pending_values_dir.parent.parent, ignore_errors=True)
+    if total_pending == 0:
+        pkg_pending_dir = pending_values_dir.parent.parent
+        if pkg_pending_dir.exists():
+            shutil.rmtree(pkg_pending_dir, ignore_errors=True)
     return total_pending
 
 
